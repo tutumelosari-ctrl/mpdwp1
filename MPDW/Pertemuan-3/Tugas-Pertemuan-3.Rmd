@@ -1,0 +1,247 @@
+---
+title: "Regresi dengan Peubah Lag"
+author: "Melosari Christy Tutu - M0401241101"
+date: "2026-09-09"
+output: html_document
+---
+
+
+```{r}
+library(forecast)
+library(ggplot2)
+library(lmtest)
+library(tseries)
+```
+```{r}
+data <- read.csv("NewDelhi_Air_quality.csv")
+head(data)
+str(data)
+dim(data)
+```
+```{r}
+data.ts <- data.frame(
+  Yt = data$AQI,
+  Xt = data$o3
+)
+
+head(data.ts)
+```
+```{r}
+summary(data.ts)
+```
+```{r}
+n <- nrow(data.ts)
+
+n_train <- round(0.8 * n)
+
+train <- data.ts[1:n_train, ]
+test <- data.ts[(n_train + 1):n, ]
+
+nrow(train)
+nrow(test)
+```
+```{r}
+model.koyck <- dLagM::koyckDlm(
+  x = train$Xt,
+  y = train$Yt
+)
+
+summary(model.koyck)
+```
+```{r}
+coef(model.koyck)
+```
+```{r}
+summary(model.koyck)
+```
+```{r}
+lag.dlm <- dLagM::finiteDLMauto(
+  formula = Yt ~ Xt,
+  data = data.frame(train),
+  q.min = 1,
+  q.max = 10,
+  model.type = "dlm",
+  error.type = "AIC",
+  trace = TRUE
+)
+```
+
+```{r}
+lag.dlm
+```
+```{r}
+model.dlm <- dLagM::dlm(
+  x = train$Xt,
+  y = train$Yt,
+  q = 10
+)
+
+summary(model.dlm)
+```
+```{r}
+coef(model.dlm)
+```
+```{r}
+library(dynlm)
+library(MLmetrics)
+library(car)
+```
+```{r}
+model.ardl.opt <- dLagM::ardlBoundOrders(
+  data = data.frame(train),
+  ic = "AIC",
+  formula = Yt ~ Xt
+)
+```
+```{r}
+model.ardl.opt
+```
+Berdasarkan hasil pemilihan kombinasi lag menggunakan kriteria AIC, diperoleh model ARDL dengan p = 2 dan q = 1 sebagai model optimum. Model tersebut menghasilkan nilai AIC terkecil, yaitu 26.87609.
+```{r}
+# Model ARDL dengan lag optimum
+model.ardl <- dLagM::ardlDlm(
+  formula = Yt ~ Xt,
+  data = train,
+  p = 2,
+  q = 1
+)
+
+summary(model.ardl)
+```
+Berdasarkan hasil estimasi model ARDL dengan lag optimum p = 2 dan q = 1, diperoleh bahwa variabel O3 saat ini memiliki pengaruh positif terhadap AQI dengan koefisien sebesar 0.490399 dan signifikan secara statistik (p-value < 0.001). Variabel AQI pada satu periode sebelumnya (Yt.1) juga berpengaruh positif dan signifikan terhadap AQI saat ini dengan koefisien sebesar 0.189061 (p-value = 0.0398). Sementara itu, lag O3 satu dan dua periode sebelumnya (Xt.1 dan Xt.2) tidak signifikan. Model memiliki R-squared sebesar 0.9782 dan adjusted R-squared sebesar 0.9765.
+
+```{r}
+fore.ardl <- dLagM::forecast(
+  model = model.ardl,
+  x = test$Xt,
+  h = nrow(test)
+)
+
+fore.ardl
+```
+```{r}
+mape.ardl <- MLmetrics::MAPE(
+  y_pred = fore.ardl$forecasts,
+  y_true = test$Yt
+)
+
+cat("MAPE Model ARDL:", mape.ardl, "\n")
+```
+Berdasarkan hasil forecasting menggunakan model ARDL(2,1) diperoleh nilai MAPE sebesar 0,006955367 atau sekitar 0,6955%. Nilai tersebut menunjukkan bahwa model ARDL memiliki tingkat kesalahan peramalan yang relatif kecil.
+
+```{r}
+dwtest(residuals(model.ardl) ~ 1)
+```
+Berdasarkan uji Durbin-Watson, diperoleh nilai DW sebesar 2,669 dengan p-value sebesar 0,9952. Karena p-value lebih besar dari taraf signifikansi 5%, maka H₀ tidak ditolak. Dengan demikian, tidak terdapat bukti adanya autokorelasi positif pada residual model ARDL.
+
+```{r}
+shapiro.test(residuals(model.ardl))
+```
+Berdasarkan uji Shapiro-Wilk, diperoleh nilai W sebesar 0,93789 dengan p-value sebesar 0,006315. Karena p-value lebih kecil dari taraf signifikansi 5%, maka H₀ ditolak. Dengan demikian, residual pada model ARDL tidak berdistribusi normal.
+```{r}
+fore.koyck <- dLagM::forecast(
+  model = model.koyck,
+  x = test$Xt,
+  h = nrow(test)
+)
+
+fore.koyck$forecasts
+```
+```{r}
+mape.koyck <- MLmetrics::MAPE(
+  y_pred = fore.koyck$forecasts,
+  y_true = test$Yt
+)
+
+cat("MAPE Model Koyck:", mape.koyck, "\n")
+```
+Berdasarkan hasil forecasting, model Koyck menghasilkan nilai MAPE sebesar 0,02909543 atau sekitar 2,91%. Nilai tersebut menunjukkan tingkat kesalahan peramalan model Koyck sebesar 2,91%.
+```{r}
+fore.dlm <- dLagM::forecast(
+  model = model.dlm,
+  x = test$Xt,
+  h = nrow(test)
+)
+
+fore.dlm$forecasts
+```
+```{r}
+mape.dlm <- MLmetrics::MAPE(
+  y_pred = fore.dlm$forecasts,
+  y_true = test$Yt
+)
+
+cat("MAPE Model DLM:", mape.dlm, "\n")
+```
+Berdasarkan nilai MAPE, model ARDL(2,1) memiliki kinerja peramalan terbaik dengan nilai MAPE sebesar 0,00695537 atau sekitar 0,70%, diikuti oleh model DLM sebesar 0,01272540 atau 1,27%, dan model Koyck sebesar 0,02909543 atau 2,91%. Dengan demikian, berdasarkan metrik MAPE, model ARDL(2,1) memberikan hasil peramalan yang paling akurat.
+
+```{r}
+hasil.forecast <- data.frame(
+  Aktual = test$Yt,
+  Koyck = fore.koyck$forecasts,
+  DLM = fore.dlm$forecasts,
+  ARDL = fore.ardl$forecasts
+)
+
+head(hasil.forecast)
+```
+```{r}
+library(tidyr)
+
+hasil.long <- pivot_longer(
+  hasil.forecast,
+  cols = c(Koyck, DLM, ARDL),
+  names_to = "Model",
+  values_to = "Forecast"
+)
+
+hasil.long$Periode <- rep(1:nrow(test), times = 3)
+```
+```{r}
+ggplot() +
+  geom_line(
+    data = hasil.forecast,
+    aes(x = 1:nrow(test), y = Aktual, color = "Aktual"),
+    linewidth = 1
+  ) +
+  geom_line(
+    data = hasil.long,
+    aes(x = Periode, y = Forecast, color = Model),
+    linewidth = 0.8
+  ) +
+  labs(
+    title = "Aktual vs Peramalan",
+    x = "Periode",
+    y = "AQI",
+    color = "Keterangan"
+  ) +
+  theme_minimal()
+```
+Grafik menunjukkan perbandingan nilai AQI aktual dengan hasil peramalan menggunakan model Koyck, DLM, dan ARDL pada data testing. Secara visual, hasil peramalan ketiga model cenderung mengikuti pola perubahan nilai aktual. Model ARDL terlihat memberikan hasil peramalan yang relatif paling mendekati nilai aktual pada beberapa periode.
+```{r}
+sse.koyck <- sum(residuals(model.koyck)^2)
+sse.dlm <- sum(residuals(model.dlm)^2)
+sse.ardl <- sum(residuals(model.ardl)^2)
+
+hasil.deviance <- data.frame(
+  Model = c("Koyck", "DLM", "ARDL"),
+  SSE = c(sse.koyck, sse.dlm, sse.ardl)
+)
+```
+
+```{r}
+hasil.perbandingan <- data.frame(
+  Model = c("Koyck", "DLM", "ARDL(2,1)"),
+  MAPE = c(mape.koyck, mape.dlm, mape.ardl),
+  SSE = c(sse.koyck, sse.dlm, sse.ardl)
+)
+
+hasil.perbandingan$MAPE <- round(hasil.perbandingan$MAPE * 100, 2)
+hasil.perbandingan$SSE <- round(hasil.perbandingan$SSE, 3)
+
+hasil.perbandingan
+```
+Berdasarkan hasil perbandingan, model Koyck memiliki nilai MAPE sebesar 2,91%, model DLM sebesar 1,27%, dan model ARDL(2,1) sebesar 0,70%. Model ARDL(2,1) memiliki nilai MAPE paling kecil sehingga memberikan hasil peramalan terbaik dibandingkan model Koyck dan DLM. Sementara itu, nilai SSE masing-masing model adalah 14,821 untuk Koyck, 2,702 untuk DLM, dan 5,844 untuk ARDL(2,1).
+
+## Kesimpulan
+Berdasarkan hasil analisis, model yang digunakan yaitu Koyck, DLM, dan ARDL memberikan hasil yang berbeda dalam melakukan peramalan AQI. Dari penentuan lag optimum, diperoleh DLM dengan lag 10 dan ARDL dengan p = 2 dan q = 1. Hasil evaluasi menunjukkan bahwa model ARDL(2,1) memiliki nilai MAPE paling kecil, yaitu 0,70%, dibandingkan DLM sebesar 1,27% dan Koyck sebesar 2,91%. Sementara itu, berdasarkan uji Durbin-Watson tidak ditemukan adanya autokorelasi positif pada residual, meskipun hasil uji Shapiro-Wilk menunjukkan bahwa residual belum berdistribusi normal. Dengan mempertimbangkan hasil peramalan tersebut, ARDL(2,1) menjadi model yang paling baik digunakan pada data AQI dalam analisis ini.

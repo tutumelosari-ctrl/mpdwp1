@@ -1,0 +1,420 @@
+---
+title: "Tugas Praktikum MPDW: Pemodelan ARIMA"
+author: "Melosari Christy Tutu - M0401241101"
+date: "2026-10-01"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: cosmo
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", fig.width = 8, fig.height = 4.5)
+```
+
+# Pendahuluan
+
+Laporan ini membangun model **ARIMA** pada data deret waktu harian tahun 2022-2024
+(peubah **TMA**, tinggi muka air) dengan tahapan: pembagian data, pengecekan
+kestasioneran, identifikasi model, pemilihan model, analisis sisaan, overfitting,
+dan peramalan.
+
+Pengaturan di bawah ini bisa diubah (nama file, peubah, proporsi data latih,
+taraf nyata). Semua angka dan kesimpulan di laporan dihitung otomatis dari
+pengaturan ini.
+
+```{r paket}
+library(readxl)
+library(forecast)
+library(tseries)
+
+file_data   <- "Data_Harian_2022_2024.xlsx"  # taruh 1 folder dengan file Rmd ini
+nama_peubah <- "TMA"
+prop_train  <- 0.90   # proporsi data latih (bebas, sesuaikan pola data)
+alpha       <- 0.05
+
+# fungsi bantu format angka (koma desimal)
+fmt  <- function(x, d = 3) format(round(x, d), nsmall = d, decimal.mark = ",")
+pfmt <- function(p) ifelse(p < 0.001, "< 0,001", format(round(p, 4), nsmall = 4, decimal.mark = ","))
+```
+
+# Data
+
+```{r data}
+data <- read_excel(file_data)
+y_all <- as.numeric(data[[nama_peubah]])
+tgl   <- as.Date(data$Date)
+
+if (any(is.na(y_all))) {          # jaga-jaga kalau ada data hilang
+  y_all <- as.numeric(na.interp(ts(y_all)))
+}
+n <- length(y_all)
+head(data)
+summary(y_all)
+```
+
+Jumlah amatan adalah **`r n`** (syarat minimal 500 amatan: **`r ifelse(n >= 500, "terpenuhi", "belum terpenuhi")`**).
+Periode data: `r format(min(tgl))` sampai `r format(max(tgl))`.
+
+```{r plot-all}
+plot(tgl, y_all, type = "l", col = "steelblue", xlab = "Tanggal", ylab = nama_peubah,
+     main = paste("Plot Deret Waktu", nama_peubah, "(Seluruh Data)"))
+```
+
+# Tahap 1: Pembagian Data Latih dan Data Uji
+
+Data dibagi secara berurutan (tidak diacak) karena ini data deret waktu. Data latih
+mengambil `r round(prop_train*100)`% amatan pertama dan sisanya menjadi data uji.
+Data uji sengaja dibuat tidak terlalu panjang, sebab ramalan ARIMA jangka panjang
+cenderung mendatar menuju rata-rata.
+
+```{r split}
+n_train <- floor(prop_train * n)
+n_test  <- n - n_train
+
+y_train   <- y_all[1:n_train]
+y_test    <- y_all[(n_train + 1):n]
+tgl_train <- tgl[1:n_train]
+tgl_test  <- tgl[(n_train + 1):n]
+
+plot(tgl, y_all, type = "n", xlab = "Tanggal", ylab = nama_peubah,
+     main = "Pembagian Data Latih dan Data Uji")
+lines(tgl_train, y_train, col = "steelblue")
+lines(tgl_test, y_test, col = "red")
+legend("topright", legend = c("Data latih", "Data uji"),
+       col = c("steelblue", "red"), lty = 1, bty = "n")
+```
+
+Data latih berisi **`r n_train`** amatan (`r format(min(tgl_train))` s.d. `r format(max(tgl_train))`)
+dan data uji berisi **`r n_test`** amatan (`r format(min(tgl_test))` s.d. `r format(max(tgl_test))`).
+
+# Tahap 2: Cek Kestasioneran Data Latih
+
+## Kestasioneran dalam Rataan
+
+Pengecekan dilakukan dengan plot deret waktu, plot ACF, dan uji ADF
+($H_0$: data tidak stasioner dalam rataan).
+
+```{r rataan-awal}
+cek_adf <- function(x) suppressWarnings(adf.test(x))
+
+plot(tgl_train, y_train, type = "l", col = "steelblue", xlab = "Tanggal",
+     ylab = nama_peubah, main = "Plot Data Latih")
+acf(y_train, lag.max = 40, main = "ACF Data Latih")
+
+adf_raw <- cek_adf(y_train)
+adf_raw
+```
+
+Uji ADF menghasilkan p-value `r pfmt(adf_raw$p.value)`, sehingga data latih
+**`r ifelse(adf_raw$p.value < alpha, "stasioner", "tidak stasioner")`** dalam rataan pada taraf nyata
+`r alpha*100`%.
+
+## Kestasioneran dalam Ragam
+
+Pengecekan memakai Box-Cox. Data dikatakan stasioner dalam ragam jika selang
+kepercayaan 95% untuk $\lambda$ memuat angka 1.
+
+```{r boxcox}
+idx <- 1:n_train
+bc  <- MASS::boxcox(lm(y_train ~ idx), lambda = seq(-5, 5, by = 0.01))
+lam     <- bc$x[which.max(bc$y)]
+ci      <- range(bc$x[bc$y > max(bc$y) - 0.5 * qchisq(0.95, 1)])
+ragam_stasioner <- (ci[1] <= 1 & ci[2] >= 1)
+```
+
+Nilai $\lambda$ optimum adalah **`r fmt(lam, 2)`** dengan selang kepercayaan 95%
+[`r fmt(ci[1], 2)`; `r fmt(ci[2], 2)`]. Selang tersebut
+**`r ifelse(ragam_stasioner, "memuat", "tidak memuat")`** angka 1, sehingga data latih
+**`r ifelse(ragam_stasioner, "sudah stasioner", "belum stasioner")`** dalam ragam.
+
+# Tahap 3: Penanganan Ketidakstasioneran
+
+Aturan yang dipakai: jika tidak stasioner dalam ragam maka dilakukan transformasi
+Box-Cox, jika tidak stasioner dalam rataan maka dilakukan differencing sampai
+uji ADF menyatakan stasioner (maksimal 2 kali).
+
+```{r penanganan}
+lam_pakai <- if (ragam_stasioner) 1 else round(lam, 2)
+y_tr <- if (ragam_stasioner) y_train else as.numeric(BoxCox(y_train, lam_pakai))
+
+z_list <- list(y_tr)
+adf_p  <- cek_adf(y_tr)$p.value
+d <- 0
+while (adf_p[d + 1] >= alpha && d < 2) {
+  d <- d + 1
+  z_list[[d + 1]] <- diff(z_list[[d]])
+  adf_p[d + 1] <- cek_adf(z_list[[d + 1]])$p.value
+}
+z <- z_list[[d + 1]]
+
+tab_adf <- data.frame(
+  Tahap = paste0("Setelah ", ifelse(ragam_stasioner, "tanpa transformasi", "transformasi Box-Cox"),
+                 ", differencing ke-", 0:d),
+  `p-value ADF` = sapply(adf_p, pfmt),
+  Keputusan = ifelse(adf_p < alpha, "Stasioner", "Tidak stasioner"),
+  check.names = FALSE)
+knitr::kable(tab_adf)
+```
+
+Transformasi: **`r ifelse(ragam_stasioner, "tidak diperlukan", paste0("Box-Cox dengan lambda = ", fmt(lam_pakai, 2)))`**.
+Differencing: **`r d` kali** (jadi orde integrasi $d = `r d`$).
+
+```{r plot-stasioner}
+plot(z, type = "l", col = "steelblue", ylab = "Data setelah penanganan",
+     main = paste("Data Latih Setelah Penanganan (d =", d, ")"))
+acf(z, lag.max = 40, main = "ACF Data Stasioner")
+```
+
+# Tahap 4: Identifikasi Model Potensial
+
+Plot ACF, PACF, dan EACF dari data yang sudah stasioner dipakai untuk menduga
+orde $p$ (AR) dan $q$ (MA).
+
+```{r acf-pacf}
+par(mfrow = c(1, 2))
+acf(z, lag.max = 30, main = "ACF")
+pacf(z, lag.max = 30, main = "PACF")
+par(mfrow = c(1, 1))
+```
+
+```{r eacf}
+TSA::eacf(z, ar.max = 7, ma.max = 7)
+```
+
+Pola ACF yang terpotong (cut off) setelah lag $q$ mengindikasikan MA($q$), pola PACF
+yang terpotong setelah lag $p$ mengindikasikan AR($p$), dan pada EACF ujung segitiga
+yang berisi simbol "o" menunjukkan kombinasi ARMA($p$,$q$). Berdasarkan ketiga alat itu,
+model-model potensial dicoba pada rentang $p$ dan $q$ dari 0 sampai 3. Rentang ini
+bisa disesuaikan dengan hasil pembacaan plot di atas.
+
+# Tahap 5: Uji Signifikansi Parameter dan Nilai AIC
+
+Setiap model kandidat diduga parameternya, lalu parameter diuji dengan uji Wald
+($H_0$: parameter sama dengan 0). Model terbaik dipilih dari model dengan semua
+parameter signifikan dan AIC terkecil.
+
+```{r kandidat}
+grid <- expand.grid(p = 0:3, q = 0:3)
+grid <- grid[!(grid$p == 0 & grid$q == 0), ]
+
+pval_koef <- function(m) {
+  co <- coef(m)
+  se <- sqrt(diag(m$var.coef))
+  2 * pnorm(-abs(co / se))
+}
+
+hasil <- lapply(seq_len(nrow(grid)), function(i) {
+  p <- grid$p[i]; q <- grid$q[i]
+  m <- tryCatch(Arima(y_tr, order = c(p, d, q), method = "ML"), error = function(e) NULL)
+  if (is.null(m)) return(NULL)
+  pv <- pval_koef(m)
+  data.frame(Model = sprintf("ARIMA(%d,%d,%d)", p, d, q), p = p, q = q,
+             AIC = m$aic, BIC = m$bic,
+             Signifikan = ifelse(isTRUE(all(pv < alpha)), "Ya", "Tidak"))
+})
+tab_kand <- do.call(rbind, hasil)
+tab_kand <- tab_kand[order(tab_kand$AIC), ]
+rownames(tab_kand) <- NULL
+knitr::kable(tab_kand[, c("Model", "AIC", "BIC", "Signifikan")], digits = 2)
+```
+
+```{r pilih}
+sig <- tab_kand[tab_kand$Signifikan == "Ya", ]
+terpilih <- if (nrow(sig) > 0) sig[which.min(sig$AIC), ] else tab_kand[which.min(tab_kand$AIC), ]
+p_b <- terpilih$p; q_b <- terpilih$q
+best <- Arima(y_tr, order = c(p_b, d, q_b), method = "ML")
+
+co <- coef(best); se <- sqrt(diag(best$var.coef))
+tab_koef <- data.frame(Parameter = names(co), Estimasi = co, `Std. Error` = se,
+                       `z hitung` = co / se, `p-value` = pval_koef(best),
+                       check.names = FALSE)
+rownames(tab_koef) <- NULL
+knitr::kable(tab_koef, digits = 4)
+```
+
+Model terpilih adalah **`r terpilih$Model`** dengan AIC `r fmt(terpilih$AIC, 2)`.
+`r ifelse(nrow(sig) > 0, "Semua parameternya signifikan pada taraf nyata yang dipakai dan AIC-nya terkecil di antara model yang semua parameternya signifikan.", "Tidak ada model kandidat yang semua parameternya signifikan, sehingga dipilih model dengan AIC terkecil.")`
+
+Sebagai pembanding, pemilihan otomatis `auto.arima`:
+
+```{r autoarima}
+auto_m <- auto.arima(y_tr, d = d, seasonal = FALSE, ic = "aic")
+auto_m
+```
+
+# Tahap 6: Analisis Sisaan
+
+Sisaan model yang baik memenuhi asumsi: menyebar normal, saling bebas (tidak ada
+autokorelasi), bernilai tengah nol, dan ragamnya homogen.
+
+```{r sisaan-plot}
+res <- as.numeric(residuals(best))
+par(mfrow = c(2, 2))
+plot(res, type = "l", main = "Plot Sisaan", ylab = "Sisaan")
+abline(h = 0, col = "red")
+qqnorm(res, main = "Normal Q-Q Plot Sisaan"); qqline(res, col = "red")
+acf(res, lag.max = 30, main = "ACF Sisaan")
+hist(res, breaks = 30, main = "Histogram Sisaan", xlab = "Sisaan", col = "lightblue")
+par(mfrow = c(1, 1))
+```
+
+```{r sisaan-uji}
+lag_lb <- 20
+u_norm  <- shapiro.test(res)
+u_jb    <- jarque.bera.test(res)
+u_auto  <- Box.test(res, lag = lag_lb, type = "Ljung-Box", fitdf = p_b + q_b)
+u_tengah <- t.test(res, mu = 0)
+u_ragam <- Box.test(res^2, lag = lag_lb, type = "Ljung-Box")
+
+tab_uji <- data.frame(
+  Asumsi = c("Normalitas", "Normalitas", "Kebebasan sisaan (tidak ada autokorelasi)",
+             "Nilai tengah sisaan sama dengan nol", "Homogenitas ragam (tidak ada efek ARCH)"),
+  Uji = c("Shapiro-Wilk", "Jarque-Bera", paste0("Ljung-Box (lag ", lag_lb, ")"),
+          "t-test", paste0("Ljung-Box sisaan kuadrat (lag ", lag_lb, ")")),
+  `p-value` = sapply(c(u_norm$p.value, u_jb$p.value, u_auto$p.value,
+                       u_tengah$p.value, u_ragam$p.value), pfmt),
+  Keputusan = ifelse(c(u_norm$p.value, u_jb$p.value, u_auto$p.value,
+                       u_tengah$p.value, u_ragam$p.value) > alpha,
+                     "Asumsi terpenuhi", "Asumsi tidak terpenuhi"),
+  check.names = FALSE)
+knitr::kable(tab_uji)
+```
+
+Hasil: sisaan **`r ifelse(u_norm$p.value > alpha & u_jb$p.value > alpha, "menyebar normal", "tidak menyebar normal")`**,
+**`r ifelse(u_auto$p.value > alpha, "tidak ada autokorelasi", "masih ada autokorelasi")`**,
+nilai tengah **`r ifelse(u_tengah$p.value > alpha, "sama dengan nol", "tidak sama dengan nol")`**, dan
+ragam **`r ifelse(u_ragam$p.value > alpha, "homogen", "tidak homogen (ada efek ARCH)")`**.
+`r ifelse(u_norm$p.value > alpha & u_jb$p.value > alpha, "", "Pelanggaran asumsi kenormalan pada data ini umumnya disebabkan oleh nilai ekstrem (ekor sebaran yang berat), yang wajar pada data tinggi muka air yang dipengaruhi hujan lebat. Karena data cukup banyak, pelanggaran ini tidak terlalu mengganggu hasil peramalan titik.")`
+
+# Tahap 7: Overfitting
+
+Model terpilih diperbesar ordenya, yaitu ARIMA($p+1$,$d$,$q$) dan ARIMA($p$,$d$,$q+1$).
+Jika parameter tambahan tidak signifikan, maka model terpilih tidak perlu diperbesar
+(tidak ada indikasi model kurang kompleks).
+
+```{r overfit}
+m_over_p <- Arima(y_tr, order = c(p_b + 1, d, q_b), method = "ML")
+m_over_q <- Arima(y_tr, order = c(p_b, d, q_b + 1), method = "ML")
+
+pv_p <- pval_koef(m_over_p)[paste0("ar", p_b + 1)]
+pv_q <- pval_koef(m_over_q)[paste0("ma", q_b + 1)]
+
+tab_over <- data.frame(
+  Model = c(terpilih$Model,
+            sprintf("ARIMA(%d,%d,%d)", p_b + 1, d, q_b),
+            sprintf("ARIMA(%d,%d,%d)", p_b, d, q_b + 1)),
+  AIC = c(best$aic, m_over_p$aic, m_over_q$aic),
+  `Parameter tambahan` = c("-", paste0("ar", p_b + 1), paste0("ma", q_b + 1)),
+  `p-value parameter tambahan` = c("-", pfmt(pv_p), pfmt(pv_q)),
+  Keputusan = c("Model terpilih",
+                ifelse(pv_p < alpha, "Signifikan", "Tidak signifikan"),
+                ifelse(pv_q < alpha, "Signifikan", "Tidak signifikan")),
+  check.names = FALSE)
+knitr::kable(tab_over, digits = 2)
+```
+
+`r ifelse(isTRUE(pv_p >= alpha) & isTRUE(pv_q >= alpha), paste0("Parameter tambahan pada kedua model yang diperbesar tidak signifikan, sehingga ", terpilih$Model, " tidak mengalami masalah overfitting dan tetap dipakai."), paste0("Ada parameter tambahan yang signifikan pada model yang diperbesar, sehingga ", terpilih$Model, " perlu dipertimbangkan kembali. Model yang diperbesar dengan AIC lebih kecil bisa menjadi alternatif."))`
+
+# Tahap 8: Peramalan
+
+## Peramalan pada Data Uji
+
+Peramalan dilakukan sebanyak `r n_test` langkah ke depan, lalu hasilnya dikembalikan
+ke skala data asli (`r ifelse(ragam_stasioner, "tidak ada transformasi yang perlu dibalik", "transformasi Box-Cox dibalik")`)
+dan dibandingkan dengan data uji.
+
+```{r forecast}
+# balik transformasi dengan aman: kalau batas selang tidak bisa dibalik
+# (terjadi saat lambda bukan 1), batasnya diganti Inf (lambda < 0) atau 0 (lambda > 0)
+inv <- function(x) {
+  x <- as.numeric(x)
+  if (ragam_stasioner) return(x)
+  if (lam_pakai == 0) return(exp(x))
+  basis <- lam_pakai * x + 1
+  suppressWarnings(ifelse(basis > 0, basis^(1 / lam_pakai), ifelse(lam_pakai < 0, Inf, 0)))
+}
+
+fc <- forecast(best, h = n_test, level = 95)
+f_mean <- inv(fc$mean)
+f_low  <- inv(fc$lower[, 1])
+f_up   <- inv(fc$upper[, 1])
+
+tampil <- 150
+tgl_tail <- tail(tgl_train, tampil)
+yl <- range(c(tail(y_train, tampil), y_test, f_mean), finite = TRUE)
+yl <- yl + c(-1, 1) * 0.15 * diff(yl)           # ruang untuk selang kepercayaan
+plot(c(tgl_tail, tgl_test), c(tail(y_train, tampil), y_test), type = "n",
+     ylim = yl, xlab = "Tanggal", ylab = nama_peubah,
+     main = paste("Peramalan", terpilih$Model, "pada Data Uji"))
+polygon(c(tgl_test, rev(tgl_test)),
+        c(pmax(f_low, yl[1]), rev(pmin(f_up, yl[2]))),
+        col = rgb(0.2, 0.4, 0.8, 0.2), border = NA)
+lines(tgl_tail, tail(y_train, tampil), col = "steelblue")
+lines(tgl_test, y_test, col = "black")
+lines(tgl_test, f_mean, col = "red", lwd = 2)
+legend("topleft", legend = c("Data latih", "Data uji", "Ramalan", "Selang 95%"),
+       col = c("steelblue", "black", "red", rgb(0.2, 0.4, 0.8, 0.4)),
+       lty = c(1, 1, 1, NA), pch = c(NA, NA, NA, 15), lwd = c(1, 1, 2, NA), bty = "n")
+```
+
+### Ketepatan Peramalan
+
+```{r akurasi}
+ukur <- function(aktual, ramal) {
+  e <- aktual - ramal
+  c(RMSE = sqrt(mean(e^2)), MAE = mean(abs(e)), MAPE = mean(abs(e / aktual)) * 100)
+}
+naif <- rep(tail(y_train, 1), n_test)
+tab_akurasi <- rbind(ukur(y_test, f_mean), ukur(y_test, naif))
+rownames(tab_akurasi) <- c(terpilih$Model, "Pembanding: ramalan naif (nilai terakhir)")
+knitr::kable(tab_akurasi, digits = 2)
+```
+
+MAPE model terpilih adalah **`r fmt(tab_akurasi[1, "MAPE"], 2)`%**.
+`r ifelse(tab_akurasi[1, "MAPE"] < 10, "Nilai ini di bawah 10% sehingga ketepatan peramalan tergolong sangat baik.", ifelse(tab_akurasi[1, "MAPE"] < 20, "Nilai ini berada di antara 10% dan 20% sehingga ketepatan peramalan tergolong baik.", "Nilai ini di atas 20% sehingga ketepatan peramalan masih terbatas."))`
+`r ifelse(tab_akurasi[1, "RMSE"] < tab_akurasi[2, "RMSE"], "Model ARIMA lebih akurat daripada ramalan naif (RMSE lebih kecil).", "Model ARIMA tidak lebih akurat daripada ramalan naif (RMSE tidak lebih kecil), sehingga perlu hati-hati dalam memakainya.")`
+
+## Peramalan ke Depan (30 Hari Setelah Data Terakhir)
+
+Model dengan orde yang sama diduga ulang memakai seluruh data, lalu dipakai
+meramal 30 hari ke depan.
+
+```{r forecast-depan}
+y_all_tr <- if (ragam_stasioner) y_all else as.numeric(BoxCox(y_all, lam_pakai))
+m_full <- Arima(y_all_tr, order = c(p_b, d, q_b), method = "ML")
+h <- 30
+fc2 <- forecast(m_full, h = h, level = 95)
+tgl_depan <- max(tgl) + 1:h
+
+tail_n <- 120
+f2_mean <- inv(fc2$mean); f2_low <- inv(fc2$lower[, 1]); f2_up <- inv(fc2$upper[, 1])
+yl2 <- range(c(tail(y_all, tail_n), f2_mean), finite = TRUE)
+yl2 <- yl2 + c(-1, 1) * 0.15 * diff(yl2)
+plot(c(tail(tgl, tail_n), tgl_depan), c(tail(y_all, tail_n), rep(NA, h)), type = "n",
+     ylim = yl2, xlab = "Tanggal", ylab = nama_peubah, main = "Peramalan 30 Hari ke Depan")
+polygon(c(tgl_depan, rev(tgl_depan)), c(pmax(f2_low, yl2[1]), rev(pmin(f2_up, yl2[2]))),
+        col = rgb(0.2, 0.4, 0.8, 0.2), border = NA)
+lines(tail(tgl, tail_n), tail(y_all, tail_n), col = "steelblue")
+lines(tgl_depan, f2_mean, col = "red", lwd = 2)
+
+knitr::kable(data.frame(Tanggal = format(tgl_depan),
+                        Ramalan = f2_mean,
+                        `Batas bawah 95%` = f2_low,
+                        `Batas atas 95%` = f2_up,
+                        check.names = FALSE)[1:10, ], digits = 2,
+             caption = "10 hari pertama hasil peramalan")
+```
+
+# Kesimpulan
+
+1. Data `r nama_peubah` sebanyak `r n` amatan dibagi menjadi `r n_train` data latih dan `r n_test` data uji.
+2. Data latih `r ifelse(adf_raw$p.value < alpha, "sudah stasioner", "belum stasioner")` dalam rataan (ADF p-value `r pfmt(adf_raw$p.value)`) dan `r ifelse(ragam_stasioner, "sudah", "belum")` stasioner dalam ragam (selang $\lambda$ [`r fmt(ci[1], 2)`; `r fmt(ci[2], 2)`]). Penanganan yang dilakukan: `r ifelse(ragam_stasioner, "tanpa transformasi", paste0("transformasi Box-Cox (lambda = ", fmt(lam_pakai, 2), ")"))` dan differencing `r d` kali.
+3. Model terbaik adalah **`r terpilih$Model`** dengan AIC `r fmt(terpilih$AIC, 2)`.
+4. Analisis sisaan: `r ifelse(u_auto$p.value > alpha, "tidak ada autokorelasi", "masih ada autokorelasi")`, `r ifelse(u_ragam$p.value > alpha, "ragam homogen", "ragam tidak homogen")`, `r ifelse(u_norm$p.value > alpha & u_jb$p.value > alpha, "sisaan normal", "sisaan tidak normal")`.
+5. Pengecekan overfitting: `r ifelse(isTRUE(pv_p >= alpha) & isTRUE(pv_q >= alpha), "tidak ditemukan masalah overfitting", "terdapat indikasi model perlu diperbesar")`.
+6. Pada data uji, model menghasilkan MAPE `r fmt(tab_akurasi[1, "MAPE"], 2)`% dan RMSE `r fmt(tab_akurasi[1, "RMSE"], 2)`.
